@@ -11,6 +11,14 @@ import {
   X,
   RotateCcw,
   Sparkles,
+  Bookmark,
+  Save,
+  Trash2,
+  Copy,
+  Pencil,
+  Check,
+  Loader2,
+  Layers,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import VisitingCardPreview, {
@@ -27,8 +35,16 @@ import {
   TEXT_3D_EFFECTS,
   isDarkColor,
 } from '../data/cardPresets';
+import {
+  loadSavedCards,
+  persistSavedCards,
+  generateCardId,
+  getCardBackgroundPreview,
+  type SavedCard,
+} from '../utils/savedCards';
+import { exportElementAsPng, exportElementAsPdf } from '../utils/exportCard';
 
-type TabId = 'details' | 'background' | 'effects';
+type TabId = 'details' | 'background' | 'effects' | 'saved';
 
 const DEFAULT_DETAILS: CardDetails = {
   name: 'Jonathan Vane',
@@ -73,7 +89,32 @@ export default function VisitingCardGenerator() {
   const [logo, setLogo] = useState<string | null>(null);
   const [qrCode, setQrCode] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [exportMode, setExportMode] = useState<'flat' | '3d'>('flat');
+
+  const [savedCards, setSavedCards] = useState<SavedCard[]>(() => loadSavedCards());
+  const [activeCardId, setActiveCardId] = useState<string | null>(null);
+  const [saveDialogOpen, setSaveDialogOpen] = useState(false);
+  const [saveLabel, setSaveLabel] = useState('');
+  const [editingRenameId, setEditingRenameId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
   const cardRef = useRef<HTMLDivElement>(null);
+  const exportStageRef = useRef<HTMLDivElement>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = (text: string, type: 'success' | 'error' = 'success') => {
+    setToast({ text, type });
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const generateQRCode = async () => {
@@ -102,58 +143,181 @@ END:VCARD`;
     generateQRCode();
   }, [details]);
 
-  const slugName = () =>
-    (details.name || 'visiting-card').trim().toLowerCase().replace(/\s+/g, '-');
+  const slugName = (customLabel?: string) =>
+    (customLabel || details.name || 'visiting-card')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'visiting-card';
 
-  const captureCardCanvas = async () => {
-    if (!cardRef.current) return null;
+  const waitForPaint = async () => {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 40)))
+    );
+  };
+
+  const runExport = async (
+    format: 'png' | 'pdf',
+    overrideMode?: 'flat' | '3d',
+    labelOverride?: string,
+    orientationOverride?: 'landscape' | 'portrait'
+  ) => {
+    const mode = overrideMode ?? exportMode;
+    const targetEl = mode === '3d' ? exportStageRef.current : cardRef.current;
+    if (!targetEl) {
+      showToast('Card preview is not ready yet.', 'error');
+      return;
+    }
+
+    setExportStatus(format === 'png' ? 'Exporting PNG…' : 'Exporting PDF…');
     setIsExporting(true);
-    // Allow React to flush un-tilted flat state before capture
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     try {
-      const html2canvas = (await import('html2canvas')).default;
-      return await html2canvas(cardRef.current, {
-        backgroundColor: null,
-        scale: 3,
-        useCORS: true,
-        logging: false,
-      });
+      await waitForPaint();
+      const suffix = mode === '3d' ? '-3d' : '';
+      const baseName = `${slugName(labelOverride)}${suffix}`;
+      if (format === 'png') {
+        await exportElementAsPng(targetEl, `${baseName}.png`);
+        showToast(mode === '3d' ? '3D PNG downloaded!' : 'HD PNG downloaded!');
+      } else {
+        await exportElementAsPdf(
+          targetEl,
+          `${baseName}.pdf`,
+          orientationOverride ?? style.orientation,
+          mode === '3d'
+        );
+        showToast(mode === '3d' ? '3D PDF downloaded!' : 'PDF Print downloaded!');
+      }
+    } catch (err) {
+      console.error('Export failed:', err);
+      showToast(
+        `Could not export ${format.toUpperCase()}. Please try again.`,
+        'error'
+      );
     } finally {
       setIsExporting(false);
+      setExportStatus(null);
     }
   };
 
-  const handleDownloadPNG = async () => {
-    const canvas = await captureCardCanvas();
-    if (!canvas) return;
-    const link = document.createElement('a');
-    link.href = canvas.toDataURL('image/png');
-    link.download = `visiting-card-${slugName()}.png`;
-    link.click();
+  const handleDownloadPNG = () => runExport('png');
+  const handleDownloadPDF = () => runExport('pdf');
+
+  // --- Saved Cards Management ---
+  const saveListToStorage = (next: SavedCard[]) => {
+    setSavedCards(next);
+    const ok = persistSavedCards(next);
+    if (!ok) {
+      showToast('Storage full — try removing a logo or old card.', 'error');
+    }
+    return ok;
   };
 
-  const handleDownloadPDF = async () => {
-    const canvas = await captureCardCanvas();
-    if (!canvas) return;
-    const { jsPDF } = await import('jspdf');
-    const isPortrait = style.orientation === 'portrait';
-    // Standard business card size in mm: 88.9 x 50.8 (3.5 x 2 in)
-    const cardW = isPortrait ? 50.8 : 88.9;
-    const cardH = isPortrait ? 88.9 : 50.8;
-    const pdf = new jsPDF({
-      orientation: isPortrait ? 'portrait' : 'landscape',
-      unit: 'mm',
-      format: 'a4',
-    });
-    const pageW = pdf.internal.pageSize.getWidth();
-    const pageH = pdf.internal.pageSize.getHeight();
-    // Scale up 1.8x centered on page for crisp preview printing
-    const drawW = cardW * 1.6;
-    const drawH = cardH * 1.6;
-    const x = (pageW - drawW) / 2;
-    const y = (pageH - drawH) / 2;
-    pdf.addImage(canvas.toDataURL('image/png'), 'PNG', x, y, drawW, drawH);
-    pdf.save(`visiting-card-${slugName()}.pdf`);
+  const openSaveDialog = () => {
+    const existing = savedCards.find((c) => c.id === activeCardId);
+    const defaultName =
+      existing?.label ||
+      [details.name, details.company].filter(Boolean).join(' — ') ||
+      'My Visiting Card';
+    setSaveLabel(defaultName);
+    setSaveDialogOpen(true);
+  };
+
+  const handleSaveAsNew = () => {
+    const trimmed = saveLabel.trim() || details.name || 'Untitled Card';
+    const now = Date.now();
+    const newCard: SavedCard = {
+      id: generateCardId(),
+      label: trimmed,
+      details: { ...details },
+      style: { ...style },
+      logo,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const next = [newCard, ...savedCards];
+    if (saveListToStorage(next)) {
+      setActiveCardId(newCard.id);
+      setSaveDialogOpen(false);
+      showToast(`Saved "${trimmed}"`);
+    }
+  };
+
+  const handleUpdateActive = () => {
+    if (!activeCardId) return handleSaveAsNew();
+    const existing = savedCards.find((c) => c.id === activeCardId);
+    if (!existing) return handleSaveAsNew();
+    const trimmed = saveLabel.trim() || existing.label;
+    const next = savedCards.map((c) =>
+      c.id === activeCardId
+        ? {
+            ...c,
+            label: trimmed,
+            details: { ...details },
+            style: { ...style },
+            logo,
+            updatedAt: Date.now(),
+          }
+        : c
+    );
+    if (saveListToStorage(next)) {
+      setSaveDialogOpen(false);
+      showToast(`Updated "${trimmed}"`);
+    }
+  };
+
+  const handleLoadCard = (card: SavedCard) => {
+    setDetails({ ...card.details });
+    setStyle({ ...card.style });
+    setLogo(card.logo);
+    setActiveCardId(card.id);
+    showToast(`Loaded "${card.label}"`);
+  };
+
+  const handleQuickDownloadSaved = async (card: SavedCard, format: 'png' | 'pdf') => {
+    setDetails({ ...card.details });
+    setStyle({ ...card.style });
+    setLogo(card.logo);
+    setActiveCardId(card.id);
+    // Allow loaded card & QR code to render before capture
+    await new Promise<void>((resolve) => setTimeout(resolve, 180));
+    await runExport(format, exportMode, card.label, card.style.orientation);
+  };
+
+  const handleDuplicateCard = (card: SavedCard) => {
+    const now = Date.now();
+    const copy: SavedCard = {
+      ...card,
+      id: generateCardId(),
+      label: `${card.label} (Copy)`,
+      details: { ...card.details },
+      style: { ...card.style },
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (saveListToStorage([copy, ...savedCards])) {
+      showToast(`Duplicated "${card.label}"`);
+    }
+  };
+
+  const handleDeleteCard = (card: SavedCard) => {
+    const next = savedCards.filter((c) => c.id !== card.id);
+    saveListToStorage(next);
+    if (activeCardId === card.id) setActiveCardId(null);
+    showToast(`Deleted "${card.label}"`);
+  };
+
+  const handleConfirmRename = (id: string) => {
+    const trimmed = renameValue.trim();
+    if (!trimmed) {
+      setEditingRenameId(null);
+      return;
+    }
+    const next = savedCards.map((c) =>
+      c.id === id ? { ...c, label: trimmed, updatedAt: Date.now() } : c
+    );
+    saveListToStorage(next);
+    setEditingRenameId(null);
+    showToast(`Renamed to "${trimmed}"`);
   };
 
   const handleDownloadVCF = () => {
@@ -270,44 +434,125 @@ END:VCARD`;
             </div>
           </div>
 
-          <button
-            onClick={() => {
-              setDetails(DEFAULT_DETAILS);
-              setStyle(DEFAULT_STYLE);
-              setLogo(null);
-            }}
-            className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
-          >
-            <RotateCcw size={13} />
-            Reset
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={openSaveDialog}
+              className="flex items-center gap-1.5 rounded-lg bg-slate-950 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-800 shadow-sm"
+            >
+              <Save size={13} />
+              Save Card
+            </button>
+            <button
+              onClick={() => {
+                setDetails(DEFAULT_DETAILS);
+                setStyle(DEFAULT_STYLE);
+                setLogo(null);
+                setActiveCardId(null);
+              }}
+              className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+            >
+              <RotateCcw size={13} />
+              Reset
+            </button>
+          </div>
         </div>
       </header>
+
+      {/* Inline Save Card Dialog */}
+      {saveDialogOpen && (
+        <div className="border-b border-slate-200 bg-slate-900 text-white">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-3 px-4 py-3 md:px-8">
+            <span className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-300">
+              <Bookmark size={14} /> Card Name:
+            </span>
+            <input
+              type="text"
+              autoFocus
+              value={saveLabel}
+              onChange={(e) => setSaveLabel(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  activeCardId ? handleUpdateActive() : handleSaveAsNew();
+                } else if (e.key === 'Escape') {
+                  setSaveDialogOpen(false);
+                }
+              }}
+              placeholder="e.g. Nadeem Personal, Studio Gold..."
+              className="min-w-[220px] flex-1 rounded-lg border border-white/20 bg-white/10 px-3 py-1.5 text-sm text-white placeholder-slate-400 outline-none focus:border-sky-400"
+            />
+            <div className="flex items-center gap-2">
+              {activeCardId && (
+                <button
+                  onClick={handleUpdateActive}
+                  className="rounded-lg bg-sky-500 px-3.5 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-sky-400"
+                >
+                  Update Saved
+                </button>
+              )}
+              <button
+                onClick={handleSaveAsNew}
+                className="rounded-lg bg-white px-3.5 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-slate-200"
+              >
+                {activeCardId ? 'Save as New' : 'Save'}
+              </button>
+              <button
+                onClick={() => setSaveDialogOpen(false)}
+                className="rounded-lg border border-white/20 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-white/10"
+                title="Cancel"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Toast Notification */}
+      {toast && (
+        <div
+          className={`fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold shadow-lg transition ${
+            toast.type === 'error'
+              ? 'bg-rose-600 text-white'
+              : 'bg-slate-950 text-white'
+          }`}
+        >
+          <span>{toast.text}</span>
+          <button onClick={() => setToast(null)} className="opacity-70 hover:opacity-100">
+            <X size={13} />
+          </button>
+        </div>
+      )}
 
       <main className="mx-auto max-w-7xl px-4 py-6 md:px-8 md:py-8">
         <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
           {/* Left Editor Panel */}
           <div className="lg:col-span-5 flex flex-col rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
             {/* Tabs */}
-            <div className="grid grid-cols-3 border-b border-slate-100 bg-slate-50/70 p-1.5 gap-1">
+            <div className="grid grid-cols-4 border-b border-slate-100 bg-slate-50/70 p-1.5 gap-1">
               {(
                 [
                   { id: 'details', label: 'Details', icon: User },
-                  { id: 'background', label: 'Colors & BG', icon: Palette },
+                  { id: 'background', label: 'Colors', icon: Palette },
                   { id: 'effects', label: '3D & Style', icon: Box },
+                  { id: 'saved', label: 'Saved', icon: Bookmark },
                 ] as const
               ).map(({ id, label, icon: Icon }) => (
                 <button
                   key={id}
                   onClick={() => setActiveTab(id)}
-                  className={`flex items-center justify-center gap-1.5 rounded-lg py-2.5 text-xs font-semibold transition ${
+                  className={`flex items-center justify-center gap-1 rounded-lg py-2.5 text-[11.5px] font-semibold transition ${
                     activeTab === id
                       ? 'bg-white text-slate-950 shadow-sm ring-1 ring-slate-200/80'
                       : 'text-slate-500 hover:text-slate-800'
                   }`}
                 >
-                  <Icon size={14} />
-                  {label}
+                  <Icon size={13} />
+                  <span>{label}</span>
+                  {id === 'saved' && savedCards.length > 0 && (
+                    <span className="ml-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-slate-900 px-1 text-[9.5px] font-bold text-white">
+                      {savedCards.length}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
@@ -833,6 +1078,174 @@ END:VCARD`;
                   </div>
                 </div>
               )}
+
+              {activeTab === 'saved' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">Saved Cards</h3>
+                      <p className="text-[11px] text-slate-500">
+                        Stored in your browser so you can edit or download anytime
+                      </p>
+                    </div>
+                    <button
+                      onClick={openSaveDialog}
+                      className="flex items-center gap-1.5 rounded-lg bg-slate-950 px-3 py-1.5 text-[11px] font-bold text-white transition hover:bg-slate-800"
+                    >
+                      <Save size={12} />
+                      Save Current
+                    </button>
+                  </div>
+
+                  {savedCards.length === 0 ? (
+                    <div className="flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-200 bg-slate-50/70 px-6 py-10 text-center">
+                      <Bookmark size={28} className="text-slate-300 mb-2" />
+                      <p className="text-xs font-semibold text-slate-700">
+                        No saved cards yet
+                      </p>
+                      <p className="text-[11px] text-slate-500 mt-1 max-w-[230px]">
+                        Click &ldquo;Save Card&rdquo; above to give this design a name and keep it here.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {savedCards.map((card) => {
+                        const isActive = card.id === activeCardId;
+                        const isRenaming = editingRenameId === card.id;
+                        return (
+                          <div
+                            key={card.id}
+                            className={`rounded-xl border p-3 transition ${
+                              isActive
+                                ? 'border-slate-900 bg-slate-50 ring-1 ring-slate-900/10'
+                                : 'border-slate-200 bg-white hover:border-slate-300'
+                            }`}
+                          >
+                            <div className="flex items-start gap-3">
+                              <button
+                                onClick={() => handleLoadCard(card)}
+                                className="h-11 w-16 shrink-0 rounded-lg border border-black/15 shadow-sm overflow-hidden flex flex-col justify-between p-1.5 text-left transition hover:scale-[1.03]"
+                                style={{
+                                  background: getCardBackgroundPreview(card.style),
+                                  color: card.style.textColor,
+                                }}
+                                title="Click to load this card"
+                              >
+                                <span
+                                  className="h-1 w-5 rounded-full opacity-80"
+                                  style={{ backgroundColor: card.style.accentColor }}
+                                />
+                                <span className="text-[7px] font-bold leading-none truncate">
+                                  {card.details.name || 'Card'}
+                                </span>
+                              </button>
+
+                              <div className="min-w-0 flex-1">
+                                {isRenaming ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      type="text"
+                                      autoFocus
+                                      value={renameValue}
+                                      onChange={(e) => setRenameValue(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') handleConfirmRename(card.id);
+                                        if (e.key === 'Escape') setEditingRenameId(null);
+                                      }}
+                                      className="w-full rounded border border-slate-300 px-2 py-0.5 text-xs font-semibold outline-none focus:border-slate-900"
+                                    />
+                                    <button
+                                      onClick={() => handleConfirmRename(card.id)}
+                                      className="rounded bg-slate-900 p-1 text-white"
+                                      title="Save name"
+                                    >
+                                      <Check size={12} />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center gap-1.5">
+                                    <p className="text-xs font-bold text-slate-900 truncate">
+                                      {card.label}
+                                    </p>
+                                    {isActive && (
+                                      <span className="rounded bg-slate-900 px-1.5 py-0.5 text-[9px] font-bold uppercase text-white">
+                                        Open
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                                <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                                  {[card.details.name, card.details.company]
+                                    .filter(Boolean)
+                                    .join(' • ')}
+                                </p>
+                                <p className="text-[9.5px] text-slate-400 mt-0.5">
+                                  Updated{' '}
+                                  {new Date(card.updatedAt).toLocaleDateString(undefined, {
+                                    month: 'short',
+                                    day: 'numeric',
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2.5">
+                              <button
+                                onClick={() => handleLoadCard(card)}
+                                className="flex items-center gap-1 rounded-md bg-slate-900 px-2.5 py-1 text-[10.5px] font-semibold text-white transition hover:bg-slate-700"
+                              >
+                                <Pencil size={10} /> Edit
+                              </button>
+                              <button
+                                onClick={() => handleQuickDownloadSaved(card, 'png')}
+                                disabled={isExporting}
+                                className="flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[10.5px] font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+                              >
+                                <FileImage size={10} /> PNG
+                              </button>
+                              <button
+                                onClick={() => handleQuickDownloadSaved(card, 'pdf')}
+                                disabled={isExporting}
+                                className="flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[10.5px] font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+                              >
+                                <FileText size={10} /> PDF
+                              </button>
+                              <div className="ml-auto flex items-center gap-1">
+                                <button
+                                  onClick={() => {
+                                    setEditingRenameId(card.id);
+                                    setRenameValue(card.label);
+                                  }}
+                                  className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                                  title="Rename card"
+                                >
+                                  <Pencil size={12} />
+                                </button>
+                                <button
+                                  onClick={() => handleDuplicateCard(card)}
+                                  className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                                  title="Duplicate card"
+                                >
+                                  <Copy size={12} />
+                                </button>
+                                <button
+                                  onClick={() => handleDeleteCard(card)}
+                                  className="rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                                  title="Delete card"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -841,33 +1254,75 @@ END:VCARD`;
             <div className="relative flex min-h-[420px] flex-col items-center justify-center rounded-2xl border border-slate-200 bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:20px_20px] bg-slate-100/80 p-6 md:p-12 overflow-x-auto">
               <VisitingCardPreview
                 cardRef={cardRef}
+                exportStageRef={exportStageRef}
                 details={details}
                 style={style}
                 logo={logo}
                 qrCode={qrCode}
                 isExporting={isExporting}
+                export3D={exportMode === '3d'}
               />
-              {style.interactiveTilt && (
+              {style.interactiveTilt && !isExporting && (
                 <p className="mt-6 text-[11px] font-medium text-slate-500">
                   Tip: Hover over the card to preview the 3D tilt & sheen effect
                 </p>
               )}
+              {exportStatus && (
+                <div className="mt-4 flex items-center gap-2 rounded-full bg-slate-950/90 px-4 py-1.5 text-xs font-semibold text-white shadow">
+                  <Loader2 size={13} className="animate-spin" />
+                  {exportStatus}
+                </div>
+              )}
             </div>
 
             {/* Export Actions */}
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+              {/* Flat vs 3D Export Mode Switch */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                  <Layers size={14} className="text-slate-500" />
+                  <span>PNG / PDF Export Style</span>
+                </div>
+                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                  <button
+                    onClick={() => setExportMode('flat')}
+                    className={`rounded-md px-3 py-1 text-[11px] font-bold transition ${
+                      exportMode === 'flat'
+                        ? 'bg-white text-slate-950 shadow-sm'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Flat Print
+                  </button>
+                  <button
+                    onClick={() => setExportMode('3d')}
+                    className={`rounded-md px-3 py-1 text-[11px] font-bold transition ${
+                      exportMode === '3d'
+                        ? 'bg-slate-950 text-white shadow-sm'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    3D Tilted Angle
+                  </button>
+                </div>
+              </div>
+
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <button
                   onClick={handleDownloadPNG}
-                  className="flex items-center justify-center gap-2 rounded-xl bg-slate-950 py-2.5 px-4 text-xs font-bold uppercase tracking-wider text-white transition hover:bg-slate-800"
+                  disabled={isExporting}
+                  className="flex items-center justify-center gap-2 rounded-xl bg-slate-950 py-2.5 px-4 text-xs font-bold uppercase tracking-wider text-white transition hover:bg-slate-800 disabled:opacity-60"
                 >
-                  <FileImage size={14} /> PNG (HD)
+                  {isExporting ? <Loader2 size={14} className="animate-spin" /> : <FileImage size={14} />}
+                  {exportMode === '3d' ? '3D PNG' : 'PNG (HD)'}
                 </button>
                 <button
                   onClick={handleDownloadPDF}
-                  className="flex items-center justify-center gap-2 rounded-xl bg-slate-950 py-2.5 px-4 text-xs font-bold uppercase tracking-wider text-white transition hover:bg-slate-800"
+                  disabled={isExporting}
+                  className="flex items-center justify-center gap-2 rounded-xl bg-slate-950 py-2.5 px-4 text-xs font-bold uppercase tracking-wider text-white transition hover:bg-slate-800 disabled:opacity-60"
                 >
-                  <FileText size={14} /> PDF Print
+                  {isExporting ? <Loader2 size={14} className="animate-spin" /> : <FileText size={14} />}
+                  {exportMode === '3d' ? '3D PDF' : 'PDF Print'}
                 </button>
                 <button
                   onClick={handleDownloadVCF}

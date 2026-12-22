@@ -45,11 +45,13 @@ export interface CardStyle {
 
 interface VisitingCardPreviewProps {
   cardRef: React.RefObject<HTMLDivElement | null>;
+  exportStageRef?: React.RefObject<HTMLDivElement | null>;
   details: CardDetails;
   style: CardStyle;
   logo: string | null;
   qrCode: string | null;
   isExporting?: boolean;
+  export3D?: boolean;
 }
 
 function hexToRgb(hex: string): { r: number; g: number; b: number } {
@@ -147,12 +149,6 @@ function getText3DStyle(
         ? { textShadow: `-1px -1px 0 rgba(255,255,255,0.25), 1px 1px ${Math.max(1, d - 1)}px rgba(0,0,0,0.6)` }
         : { textShadow: `-1px -1px 0 rgba(255,255,255,0.9), 1px 1px ${Math.max(1, d)}px rgba(15,23,42,0.3)` };
     case 'metallic':
-      if (isExporting) {
-        return {
-          color: accentColor,
-          textShadow: `0 1px 2px rgba(0,0,0,0.35), 0 ${Math.min(4, d)}px ${d * 2}px rgba(0,0,0,0.25)`,
-        };
-      }
       return {
         backgroundImage: isLightText
           ? `linear-gradient(180deg, #ffffff 0%, ${accentColor} 48%, #92400e 100%)`
@@ -199,11 +195,13 @@ function getCardShadowStyle(effect: CardEffect3D, accentColor: string): React.CS
 
 export default function VisitingCardPreview({
   cardRef,
+  exportStageRef,
   details,
   style,
   logo,
   qrCode,
   isExporting = false,
+  export3D = false,
 }: VisitingCardPreviewProps) {
   const [tilt, setTilt] = useState({ rotateX: 0, rotateY: 0, glareX: 50, glareY: 50, active: false });
 
@@ -382,22 +380,29 @@ export default function VisitingCardPreview({
 
   return (
     <div
+      ref={exportStageRef}
       className="flex items-center justify-center select-none"
-      style={{ perspective: '1200px' }}
+      style={{
+        perspective: '1200px',
+        padding: isExporting && export3D ? '44px 52px' : '0px',
+      }}
       onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}
     >
       <div
         style={{
-          transform:
-            !isExporting && style.interactiveTilt
+          transform: isExporting && export3D
+            ? 'rotateX(9deg) rotateY(-14deg) scale(1)'
+            : !isExporting && style.interactiveTilt
               ? `rotateX(${tilt.rotateX}deg) rotateY(${tilt.rotateY}deg) ${
                   tilt.active ? 'scale(1.015)' : 'scale(1)'
                 }`
               : 'none',
-          transition: tilt.active
-            ? 'transform 0.08s ease-out'
-            : 'transform 0.45s cubic-bezier(0.22, 1, 0.36, 1)',
+          transition: isExporting
+            ? 'none'
+            : tilt.active
+              ? 'transform 0.08s ease-out'
+              : 'transform 0.45s cubic-bezier(0.22, 1, 0.36, 1)',
           transformStyle: 'preserve-3d',
         }}
       >
